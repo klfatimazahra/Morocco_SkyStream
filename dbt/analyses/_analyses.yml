@@ -1,0 +1,11 @@
+version: 2
+
+models:
+  - name: v_kpi_airport_waves
+    description: "Business Question 1: Which Moroccan airports experience the sharpest hourly traffic concentration across morning, midday, and evening waves?"
+  - name: v_kpi_overflight_split
+    description: "Business Question 2: What share of aircraft detected in Moroccan airspace are high-altitude overflights versus flights operating in terminal airspace near a Moroccan airport?"
+  - name: v_kpi_carrier_share
+    description: "Business Question 3: Which airline callsign prefixes and aircraft registration countries account for the largest share of movements across Moroccan airspace sectors?"
+  - name: v_kpi_ground_persistence
+    description: "Business Question 4: Which aircraft remain On Ground at the same Moroccan airport across multiple consecutive snapshots (extended ground stays) versus transitioning between flight phases?"

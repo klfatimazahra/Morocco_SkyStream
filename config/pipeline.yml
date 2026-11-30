@@ -1,0 +1,26 @@
+lakehouse:
+  bucket: "lakehouse"
+  bronze_prefix: "bronze/opensky"
+  silver_prefix: "silver/observations"
+  gold_prefix: "gold"
+
+opensky:
+  states_url: "https://opensky-network.org/api/states/all"
+  bbox:
+    lamin: 21.3
+    lomin: -17.1
+    lamax: 36.0
+    lomax: -1.0
+  polls_per_run: 3
+  poll_interval_seconds: 10
+  request_timeout_seconds: 15
+
+silver:
+  vertical_rate_deadband_ms: 2.5
+  spark_driver_memory: "1g"
+  spark_shuffle_partitions: 4
+
+orchestration:
+  bronze_dag_id: "bronze_ingest_opensky"
+  silver_dag_id: "silver_spark_transform"
+  gold_dag_id: "gold_dbt_warehouse"

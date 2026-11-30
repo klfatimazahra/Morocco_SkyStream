@@ -1,0 +1,19 @@
+version: 2
+
+sources:
+  - name: minio_lakehouse
+    description: "MinIO S3 Medallion Lakehouse layers (Bronze JSON & Silver Parquet)."
+    tables:
+      - name: bronze_opensky
+        description: "Raw immutable OpenSky state-vector JSON files landed every 10s per batch."
+        meta:
+          external_location: "read_json_auto('s3://{{ env_var('LAKEHOUSE_BUCKET', 'lakehouse') }}/bronze/opensky/**/*.json', union_by_name=true)"
+        loaded_at_field: "CAST(ingested_at_utc AS TIMESTAMP)"
+        freshness:
+          warn_after: {count: 2, period: hour}
+          error_after: {count: 6, period: hour}
+
+      - name: silver_observations
+        description: "Cleaned, deduplicated, Hive-partitioned Parquet observations produced by PySpark."
+        meta:
+          external_location: "read_parquet('s3://{{ env_var('LAKEHOUSE_BUCKET', 'lakehouse') }}/silver/observations/**/*.parquet', hive_partitioning=true)"

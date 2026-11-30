@@ -1,0 +1,26 @@
+version: 2
+
+seeds:
+  - name: moroccan_airports
+    description: "Active Moroccan airports directory seeded from MoroccoAPI v2 (reproducible via scripts/fetch_airports.py)."
+    config:
+      column_types:
+        icao_code: varchar
+        iata_code: varchar
+        airport_name: varchar
+        airport_type: varchar
+        municipality: varchar
+        region: varchar
+        latitude: double
+        longitude: double
+    columns:
+      - name: icao_code
+        tests:
+          - unique
+          - not_null
+      - name: latitude
+        tests:
+          - not_null
+      - name: longitude
+        tests:
+          - not_null

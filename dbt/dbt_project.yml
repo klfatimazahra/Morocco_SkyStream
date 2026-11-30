@@ -1,0 +1,32 @@
+name: "Morocco_SkyStream"
+version: "1.0.0"
+config-version: 2
+
+profile: "Morocco_SkyStream"
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  Morocco_SkyStream:
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: marts
+      +post-hook: "COPY {{ this }} TO 's3://{{ env_var('LAKEHOUSE_BUCKET', 'lakehouse') }}/gold/{{ this.name }}.parquet' (FORMAT PARQUET);"
+    kpis:
+      +materialized: table
+      +schema: kpis
+      +post-hook: "COPY {{ this }} TO 's3://{{ env_var('LAKEHOUSE_BUCKET', 'lakehouse') }}/gold/{{ this.name }}.parquet' (FORMAT PARQUET);"
+
+snapshots:
+  Morocco_SkyStream:
+    +target_schema: snapshots
+    +post-hook: "COPY {{ this }} TO 's3://{{ env_var('LAKEHOUSE_BUCKET', 'lakehouse') }}/gold/{{ this.name }}.parquet' (FORMAT PARQUET);"

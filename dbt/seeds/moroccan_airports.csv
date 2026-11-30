@@ -1,0 +1,13 @@
+icao_code,iata_code,airport_name,airport_type,municipality,region,latitude,longitude
+GMAD,AGA,Agadir Al Massira Airport,large_airport,Agadir,Souss-Massa,30.325001,-9.41307
+GMFF,FEZ,Fès–Saïs Airport,medium_airport,Fès,Fès-Meknès,33.927299,-4.97796
+GMFO,OUD,Angads Airport,medium_airport,Oujda,Oriental,34.787201,-1.92399
+GMME,RBA,Rabat–Salé Airport,medium_airport,Rabat,Rabat-Salé-Kénitra,34.051498,-6.75152
+GMMH,VIL,Dakhla Airport,medium_airport,Dakhla,Dakhla-Oued Ed-Dahab,23.7183,-15.932
+GMML,EUN,Hassan I Airport,medium_airport,Laayoune,Laâyoune-Sakia El Hamra,27.151699,-13.2192
+GMMN,CMN,Mohammed V International Airport,large_airport,Casablanca,Casablanca-Settat,33.3675,-7.58997
+GMMW,NDR,Nador International Airport,medium_airport,Nador,Oriental,34.9888,-3.02821
+GMMX,RAK,Marrakesh Menara Airport,large_airport,Marrakesh,Marrakech-Safi,31.606899,-8.0363
+GMMZ,OZZ,Ouarzazate Airport,medium_airport,Ouarzazate,Drâa-Tafilalet,30.9391,-6.90943
+GMTA,AHU,Cherif Al Idrissi Airport,medium_airport,Al Hoceima,Tanger-Tétouan-Al Hoceïma,35.177101,-3.83953
+GMTT,TNG,Tangier Ibn Battouta Airport,large_airport,Tangier,Tanger-Tétouan-Al Hoceïma,35.726898,-5.91689

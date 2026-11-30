@@ -1,0 +1,72 @@
+version: 2
+
+models:
+  - name: dim_airport
+    description: "Active Moroccan airports dimension."
+    columns:
+      - name: icao_code
+        tests: [unique, not_null]
+
+  - name: dim_aircraft
+    description: "Deduplicated aircraft transponders observed in Moroccan airspace."
+    columns:
+      - name: icao24
+        tests: [unique, not_null]
+
+  - name: dim_airspace_sector
+    description: "Four latitude-banded Moroccan airspace sectors."
+    columns:
+      - name: sector_id
+        tests: [unique, not_null]
+      - name: sector_name
+        tests:
+          - unique
+          - not_null
+          - accepted_values:
+              values: ["North / Gibraltar", "Atlantic Central", "Atlas / South", "Sahara"]
+
+  - name: dim_date
+    description: "Hourly calendar dimension with Moroccan aviation traffic wave windows."
+    columns:
+      - name: date_hour_key
+        tests: [unique, not_null]
+
+  - name: fct_airspace_observation
+    description: "Fact table at grain: 1 deduplicated aircraft transponder observation per poll."
+    columns:
+      - name: observation_id
+        tests: [unique, not_null]
+      - name: icao24
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_aircraft')
+              field: icao24
+      - name: nearest_airport_icao
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_airport')
+              field: icao_code
+      - name: sector_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_airspace_sector')
+              field: sector_id
+      - name: date_hour_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_date')
+              field: date_hour_key
+      - name: flight_phase
+        tests:
+          - not_null
+          - accepted_values:
+              values:
+                - "On Ground"
+                - "Climbing / Departure"
+                - "Descending / Approach"
+                - "Cruising Transit"
+                - "Terminal / Low Altitude"
