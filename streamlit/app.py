@@ -1,6 +1,8 @@
+import json
 import os
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
 import duckdb
 import pandas as pd
 import plotly.express as px
@@ -14,7 +16,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Hide sidebar completely & style executive KPI cards and top filter bar
+# Hide sidebar completely & style executive cards, extraction banner, and top filter bar
 st.markdown(
     """
     <style>
@@ -22,7 +24,7 @@ st.markdown(
         display: none !important;
     }
     .block-container {
-        padding-top: 1.2rem;
+        padding-top: 1.1rem;
         padding-bottom: 1.5rem;
         max-width: 96%;
     }
@@ -41,7 +43,7 @@ st.markdown(
         background: #111827;
         border: 1px solid #243044;
         border-radius: 12px;
-        margin-bottom: 14px;
+        margin-bottom: 12px;
     }
     .live-pill {
         background: rgba(16, 185, 129, 0.15);
@@ -51,6 +53,21 @@ st.markdown(
         border-radius: 999px;
         font-size: 0.84rem;
         font-weight: 600;
+    }
+    .map-timestamp-bar {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        background: linear-gradient(90deg, #0f172a, #1e293b);
+        border: 1px solid #334155;
+        border-left: 4px solid #facc15;
+        border-radius: 8px;
+        padding: 9px 14px;
+        margin-bottom: 8px;
+        font-size: 0.86rem;
+        color: #e2e8f0;
     }
     </style>
     """,
@@ -64,7 +81,9 @@ BUCKET_NAME = os.getenv("LAKEHOUSE_BUCKET", "lakehouse")
 GOLD_BUCKET_PATH = f"s3://{BUCKET_NAME}/gold"
 SILVER_BUCKET_PATH = f"s3://{BUCKET_NAME}/silver/observations"
 
-# Crisp yellow airplane SVG icon pointing North (0 deg), rotated dynamically by flight heading
+MOROCCO_TZ = timezone(timedelta(hours=1))
+
+# Crisp yellow airplane SVG pointing North (0 deg), rotated dynamically by flight heading
 PLANE_SVG = """
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <path fill="#FACC15" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"
@@ -72,6 +91,21 @@ PLANE_SVG = """
 </svg>
 """.strip()
 PLANE_ICON_URL = f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(PLANE_SVG)}"
+
+FALLBACK_AIRPORTS = [
+    ("GMMN", "CMN", "Casablanca", "Mohammed V International", "Primary International Hub", 33.3675, -7.5899),
+    ("GMMX", "RAK", "Marrakech", "Menara Airport", "Primary International Hub", 31.6069, -8.0363),
+    ("GMTT", "TNG", "Tangier", "Ibn Battouta Airport", "International Gateway", 35.7269, -5.9169),
+    ("GMAD", "AGA", "Agadir", "Al Massira Airport", "International Gateway", 30.3250, -9.4131),
+    ("GMFF", "FEZ", "Fès", "Saïss Airport", "Regional International", 33.9273, -4.9779),
+    ("GMME", "RBA", "Rabat", "Salé Airport", "Capital Airport", 34.0515, -6.7515),
+    ("GMFO", "OUD", "Oujda", "Angads Airport", "Regional International", 34.7872, -1.9240),
+    ("GMMW", "NDR", "Nador", "El Aroui Airport", "Regional International", 34.9888, -3.0282),
+    ("GMTA", "AHU", "Al Hoceima", "Cherif Al Idrissi Airport", "Regional Airport", 35.1771, -3.8395),
+    ("GMMZ", "OZZ", "Ouarzazate", "Ouarzazate Airport", "Regional Airport", 30.9391, -6.9094),
+    ("GMML", "EUN", "Laayoune", "Hassan I Airport", "Southern Hub", 27.1517, -13.2192),
+    ("GMMH", "VIL", "Dakhla", "Dakhla Airport", "Southern Hub", 23.7183, -15.9320),
+]
 
 AIRLINE_FULL_NAMES = {
     "RAM": "Royal Air Maroc",
@@ -156,6 +190,16 @@ def resolve_airline_name(prefix: str | None) -> str:
     return f"Other Airline ({code})"
 
 
+def assign_sector_name(lat: float) -> str:
+    if lat >= 34.0:
+        return "North / Gibraltar"
+    if lat >= 31.0:
+        return "Atlantic Central"
+    if lat >= 27.0:
+        return "Atlas / South"
+    return "Sahara"
+
+
 def get_duckdb_conn() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(":memory:")
     con.execute("INSTALL httpfs; LOAD httpfs;")
@@ -187,7 +231,7 @@ def query_gold(sql: str) -> pd.DataFrame:
 @st.cache_data(ttl=120, show_spinner=False)
 def load_airports_df() -> pd.DataFrame:
     try:
-        return query_gold(
+        df = query_gold(
             f"""
             SELECT DISTINCT
                 icao_code,
@@ -201,12 +245,127 @@ def load_airports_df() -> pd.DataFrame:
             ORDER BY municipality, airport_name
             """
         )
+        if not df.empty:
+            return df
     except Exception:
-        return pd.DataFrame()
+        pass
+
+    return pd.DataFrame(
+        FALLBACK_AIRPORTS,
+        columns=[
+            "icao_code",
+            "iata_code",
+            "municipality",
+            "airport_name",
+            "hub_tier",
+            "latitude",
+            "longitude",
+        ],
+    )
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def load_live_kafka_planes() -> pd.DataFrame:
+    """Read the last 3 minutes of Kafka telemetry and keep each aircraft's latest position."""
+    from kafka import KafkaConsumer, TopicPartition
+
+    bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+    topic = os.getenv("KAFKA_TOPIC", "opensky-live")
+    consumer = KafkaConsumer(
+        bootstrap_servers=bootstrap,
+        api_version=(3, 8, 0),
+        request_timeout_ms=5000,
+        consumer_timeout_ms=1500,
+        value_deserializer=lambda m: json.loads(m.decode("utf-8")),
+    )
+    try:
+        tp = TopicPartition(topic, 0)
+        consumer.assign([tp])
+        end_offset = consumer.end_offsets([tp]).get(tp, 0)
+        if end_offset == 0:
+            return pd.DataFrame()
+
+        # Pull last ~1,200 messages (~3-4 minutes of stream updates) to bridge brief receiver gaps
+        start_offset = max(0, end_offset - 1200)
+        consumer.seek(tp, start_offset)
+
+        records = []
+        deadline = datetime.now(timezone.utc).timestamp() + 2.0
+        while datetime.now(timezone.utc).timestamp() < deadline:
+            batch = consumer.poll(timeout_ms=300, max_records=1200)
+            if not batch:
+                if records:
+                    break
+                continue
+            for msgs in batch.values():
+                for msg in msgs:
+                    records.append(msg.value)
+            if consumer.position(tp) >= end_offset:
+                break
+
+        if not records:
+            return pd.DataFrame()
+
+        kdf = pd.DataFrame(records)
+        kdf["obs_dt"] = pd.to_datetime(kdf["observed_at_utc"], utc=True)
+        cutoff = kdf["obs_dt"].max() - timedelta(minutes=3)
+
+        # Keep every active aircraft seen in the last 3 minutes using its newest coordinates
+        kdf = (
+            kdf[kdf["obs_dt"] >= cutoff]
+            .sort_values("obs_dt")
+            .drop_duplicates(subset=["icao24"], keep="last")
+            .copy()
+        )
+
+        kdf["airline_full_name"] = kdf["airline_prefix"].apply(resolve_airline_name)
+        kdf["flight_status"] = kdf["flight_phase"].map(PHASE_DISPLAY).fillna(kdf["flight_phase"])
+        kdf["flight_number"] = kdf["callsign"].apply(
+            lambda c: "Private / Unlisted Flight" if not c or c == "UNKNOWN" else str(c).strip()
+        )
+        kdf["sector_name"] = kdf["latitude"].astype(float).apply(assign_sector_name)
+        kdf["is_terminal_traffic"] = kdf["on_ground"].fillna(False) | (
+            kdf["effective_altitude_m"].fillna(0) < 3000
+        )
+        kdf["is_overflight"] = (~kdf["on_ground"].fillna(False)) & (
+            kdf["effective_altitude_m"].fillna(0) >= 8000
+        )
+        for col, default in [
+            ("departure_date", kdf["obs_dt"].dt.strftime("%Y-%m-%d")),
+            ("departure_time_utc", kdf["obs_dt"].dt.strftime("%Y-%m-%d %H:%M:%S UTC")),
+            ("departure_airport", "En-Route (In Flight)"),
+            ("extracted_at_utc", kdf["observed_at_utc"]),
+        ]:
+            if col not in kdf.columns:
+                kdf[col] = default
+        return kdf
+    finally:
+        consumer.close()
+
+
+def apply_top_filters(
+    data: pd.DataFrame,
+    sectors: list[str],
+    airport_icao: str,
+    scope: str,
+    status_label: str,
+) -> pd.DataFrame:
+    if data.empty:
+        return data
+    out = data[data["sector_name"].isin(sectors)].copy()
+    if airport_icao != "ALL":
+        out = out[out["nearest_airport_icao"] == airport_icao]
+    if scope == "Local Airport Arrivals & Departures":
+        out = out[out["is_terminal_traffic"]]
+    elif scope == "High-Altitude Overflights (Passing Through)":
+        out = out[out["is_overflight"]]
+    if status_label != "All Statuses":
+        out = out[out["flight_status"] == status_label]
+    return out
 
 
 def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk.Deck:
-    """Render Flightradar24-style dark map with rotated yellow airplane icons."""
+    """Render Flightradar24-style dark map with crisp, accurately oriented yellow aircraft."""
     latest = (
         df.sort_values("observed_at_utc")
         .groupby("icao24", as_index=False)
@@ -216,7 +375,6 @@ def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk
     )
 
     heading = pd.to_numeric(latest.get("true_track_deg", 0), errors="coerce").fillna(0.0)
-    # PyDeck IconLayer rotates counter-clockwise; convert clockwise compass heading to CCW angle
     latest["icon_angle"] = (360.0 - heading) % 360.0
     latest["icon_data"] = [
         {"url": PLANE_ICON_URL, "width": 64, "height": 64, "anchorX": 32, "anchorY": 32}
@@ -225,10 +383,12 @@ def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk
     latest["alt_fmt"] = latest["effective_altitude_m"].fillna(0).round(0).astype(int).astype(str) + " m"
     latest["spd_fmt"] = latest["ground_speed_kmh"].fillna(0).round(0).astype(int).astype(str) + " km/h"
     latest["dist_fmt"] = latest["distance_to_airport_km"].fillna(0).round(0).astype(int).astype(str) + " km"
+    latest["dep_date_fmt"] = latest.get("departure_date", "N/A").fillna("N/A")
+    latest["dep_time_fmt"] = latest.get("departure_time_utc", "N/A").fillna("N/A")
+    latest["dep_origin_fmt"] = latest.get("departure_airport", "En-Route").fillna("En-Route")
 
     layers = []
 
-    # Subtle Moroccan airport markers & city labels
     if not airports_df.empty:
         ap = airports_df.copy()
         layers.append(
@@ -236,12 +396,12 @@ def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk
                 "ScatterplotLayer",
                 data=ap,
                 get_position="[longitude, latitude]",
-                get_fill_color=[56, 189, 248, 190],
+                get_fill_color=[56, 189, 248, 210],
                 get_line_color=[15, 23, 42, 255],
                 line_width_min_pixels=1.5,
-                get_radius=6500,
+                get_radius=6000,
                 radius_min_pixels=4,
-                radius_max_pixels=7,
+                radius_max_pixels=6,
                 pickable=False,
             )
         )
@@ -251,15 +411,15 @@ def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk
                 data=ap,
                 get_position="[longitude, latitude]",
                 get_text="municipality",
-                get_size=12,
-                get_color=[226, 232, 240, 220],
+                character_set="auto",
+                get_size=11,
+                get_color=[226, 232, 240, 225],
                 get_alignment_baseline="'top'",
                 get_pixel_offset=[0, 8],
                 pickable=False,
             )
         )
 
-    # Yellow airplane icons oriented in direction of flight
     layers.append(
         pdk.Layer(
             "IconLayer",
@@ -267,26 +427,29 @@ def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk
             get_icon="icon_data",
             get_position="[longitude, latitude]",
             get_angle="icon_angle",
-            get_size=28,
+            get_size=18,
             size_scale=1,
-            size_min_pixels=18,
-            size_max_pixels=34,
+            size_min_pixels=13,
+            size_max_pixels=20,
             pickable=True,
         )
     )
 
     view_state = pdk.ViewState(
-        latitude=31.2,
-        longitude=-7.5,
-        zoom=4.8,
+        latitude=30.0,
+        longitude=-8.5,
+        zoom=4.6,
         pitch=0,
     )
 
     tooltip = {
         "html": (
-            "<div style='font-family: sans-serif; font-size: 12px; line-height: 1.5;'>"
-            "<b style='color:#FACC15; font-size:13px;'>✈️ {flight_number}</b><br/>"
+            "<div style='font-family: sans-serif; font-size: 12px; line-height: 1.55;'>"
+            "<b style='color:#FACC15; font-size:13px;'>✈️ {flight_number}</b> "
+            "<span style='color:#94A3B8;'>({icao24})</span><br/>"
             "<b>Airline:</b> {airline_full_name}<br/>"
+            "<b>Departure Date:</b> {dep_date_fmt}<br/>"
+            "<b>Departure / Origin:</b> {dep_time_fmt}<br/>"
             "<b>Status:</b> {flight_status}<br/>"
             "<b>Nearest Airport:</b> {airport_full_name} ({dist_fmt})<br/>"
             "<b>Altitude:</b> {alt_fmt} &nbsp;|&nbsp; <b>Speed:</b> {spd_fmt}"
@@ -297,7 +460,7 @@ def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk
             "color": "#F8FAFC",
             "border": "1px solid #334155",
             "borderRadius": "8px",
-            "padding": "8px 12px",
+            "padding": "9px 13px",
         },
     }
 
@@ -320,29 +483,25 @@ with hdr_left:
                     ✈️ Moroccan Airspace & Airport Operations Monitor
                 </span>
                 <div style="font-size: 0.88rem; color: #94a3b8; margin-top: 3px;">
-                    Flight Activity, Airport Traffic Peaks, Airline Market Share & Ground Turnaround Times
+                    Real-Time Radar Stream, Airport Traffic Peaks, Airline Market Share & Ground Turnaround Times
                 </div>
             </div>
-            <span class="live-pill">● AUTO-REFRESH (30s)</span>
+            <span class="live-pill">● LIVE AUTO-REFRESH (15s)</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
 with hdr_right:
     st.write("")
-    if st.button("🔄 Refresh Data", use_container_width=True):
+    if st.button("🔄 Refresh Now", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
 airports_df = load_airports_df()
-airport_lookup = (
-    {
-        row.icao_code: f"{row.municipality} — {row.airport_name}"
-        for row in airports_df.itertuples()
-    }
-    if not airports_df.empty
-    else {}
-)
+airport_lookup = {
+    row.icao_code: f"{row.municipality} — {row.airport_name}"
+    for row in airports_df.itertuples()
+}
 airport_display_options = ["All Moroccan Airports"] + sorted(airport_lookup.values())
 reverse_airport_lookup = {v: k for k, v in airport_lookup.items()}
 
@@ -381,8 +540,17 @@ with st.container(border=True):
         )
 
 
-@st.fragment(run_every=30)
+@st.fragment(run_every=15)
 def render_live_dashboard() -> None:
+    kafka_error = None
+    live_kafka_raw = pd.DataFrame()
+    try:
+        live_kafka_raw = load_live_kafka_planes()
+    except Exception as exc:
+        kafka_error = str(exc)
+
+    gold_ready = False
+    fct = pd.DataFrame()
     try:
         fct = query_gold(
             f"""
@@ -403,74 +571,78 @@ def render_live_dashboard() -> None:
                 ON f.sector_id = s.sector_id
             """
         )
+        if not fct.empty:
+            gold_ready = True
     except Exception:
+        gold_ready = False
+
+    if not gold_ready and live_kafka_raw.empty:
         st.info(
-            "⏳ **Waiting for initial flight data...** "
-            "As soon as the first batch finishes processing, aircraft positions and airport charts will appear automatically."
+            "⏳ **Waiting for initial flight telemetry...** "
+            "As soon as the Kafka live stream or warehouse pipeline produces its first batch, "
+            "aircraft and airport charts will appear here automatically."
         )
+        if kafka_error:
+            st.caption(f"Stream connection status: `{kafka_error}`")
         return
 
-    if fct.empty:
-        st.warning("No flight records have been received yet.")
-        return
+    if gold_ready:
+        if "true_track_deg" not in fct.columns:
+            try:
+                headings = query_gold(
+                    f"""
+                    SELECT LOWER(TRIM(icao24)) AS icao24, LAST(true_track_deg) AS true_track_deg
+                    FROM read_parquet('{SILVER_BUCKET_PATH}/**/*.parquet', hive_partitioning=true)
+                    GROUP BY 1
+                    """
+                )
+                fct = fct.merge(headings, on="icao24", how="left")
+            except Exception:
+                fct["true_track_deg"] = 0.0
 
-    # Pull flight heading (true_track_deg) from Silver if not yet materialized in Gold fact
-    if "true_track_deg" not in fct.columns:
-        try:
-            headings = query_gold(
-                f"""
-                SELECT LOWER(TRIM(icao24)) AS icao24, LAST(true_track_deg) AS true_track_deg
-                FROM read_parquet('{SILVER_BUCKET_PATH}/**/*.parquet', hive_partitioning=true)
-                GROUP BY 1
-                """
-            )
-            fct = fct.merge(headings, on="icao24", how="left")
-        except Exception:
-            fct["true_track_deg"] = 0.0
+        fct["airport_full_name"] = fct.apply(
+            lambda r: f"{r['municipality']} — {r['airport_name']}"
+            if pd.notna(r.get("airport_name")) and pd.notna(r.get("municipality"))
+            else str(r.get("nearest_airport_icao", "Unknown Airport")),
+            axis=1,
+        )
+        fct["airline_full_name"] = fct["airline_prefix"].apply(resolve_airline_name)
+        fct["flight_status"] = fct["flight_phase"].map(PHASE_DISPLAY).fillna(fct["flight_phase"])
+        fct["flight_number"] = fct["callsign"].apply(
+            lambda c: "Private / Unlisted Flight" if not c or c == "UNKNOWN" else str(c).strip()
+        )
+        fct["departure_date"] = pd.to_datetime(fct["observed_at_utc"]).dt.strftime("%Y-%m-%d")
+        fct["departure_time_utc"] = pd.to_datetime(fct["observed_at_utc"]).dt.strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+        fct["departure_airport"] = "Warehouse Snapshot"
 
-    # Full human-readable labels for non-technical users
-    fct["airport_full_name"] = fct.apply(
-        lambda r: f"{r['municipality']} — {r['airport_name']}"
-        if pd.notna(r.get("airport_name")) and pd.notna(r.get("municipality"))
-        else str(r.get("nearest_airport_icao", "Unknown Airport")),
-        axis=1,
+    # Apply Top Filters to both Live Stream (Kafka) and Historical Warehouse (Gold)
+    live_df = apply_top_filters(
+        live_kafka_raw, sector_filter, selected_airport_icao, traffic_scope, phase_filter_label
     )
-    fct["airline_full_name"] = fct["airline_prefix"].apply(resolve_airline_name)
-    fct["flight_status"] = fct["flight_phase"].map(PHASE_DISPLAY).fillna(fct["flight_phase"])
-    fct["flight_number"] = fct["callsign"].apply(
-        lambda c: "Private / Unlisted Flight" if not c or c == "UNKNOWN" else str(c).strip()
+    hist_df = apply_top_filters(
+        fct, sector_filter, selected_airport_icao, traffic_scope, phase_filter_label
     )
 
-    # Freshness status line
-    latest_ts = pd.to_datetime(fct["observed_at_utc"], utc=True).max()
-    age_mins = max(0, int((datetime.now(timezone.utc) - latest_ts).total_seconds() // 60))
-    synced_time = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-    st.caption(
-        f"Latest Radar Batch: **{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}** "
-        f"({age_mins} min ago)  •  Screen Refreshed: **{synced_time}**"
-    )
+    # For map fallback when Kafka is starting, use ONLY the single newest warehouse timestamp
+    latest_hist_snapshot = pd.DataFrame()
+    if not hist_df.empty:
+        newest_ts = hist_df["observed_at_utc"].max()
+        latest_hist_snapshot = hist_df[hist_df["observed_at_utc"] == newest_ts].copy()
 
-    # Apply Top Filters
-    df = fct[fct["sector_name"].isin(sector_filter)].copy()
-    if selected_airport_icao != "ALL":
-        df = df[df["nearest_airport_icao"] == selected_airport_icao]
-    if traffic_scope == "Local Airport Arrivals & Departures":
-        df = df[df["is_terminal_traffic"]]
-    elif traffic_scope == "High-Altitude Overflights (Passing Through)":
-        df = df[df["is_overflight"]]
-    if phase_filter_label != "All Statuses":
-        df = df[df["flight_status"] == phase_filter_label]
+    active_df = live_df if not live_kafka_raw.empty else latest_hist_snapshot
 
-    if df.empty:
+    if active_df.empty:
         st.warning("No flights match your current filter selection. Try selecting 'All' in the filters above.")
         return
 
     # --- Top Executive KPI Summary ---
-    total_aircraft = df["icao24"].nunique()
-    terminal_share = df["is_terminal_traffic"].mean() * 100
-    overflight_share = df["is_overflight"].mean() * 100
+    total_aircraft = active_df["icao24"].nunique()
+    terminal_share = active_df["is_terminal_traffic"].mean() * 100
+    overflight_share = active_df["is_overflight"].mean() * 100
 
-    terminal_only = df[df["is_terminal_traffic"]]
+    terminal_only = active_df[active_df["is_terminal_traffic"]]
     top_hub = (
         terminal_only.groupby("airport_full_name")["icao24"]
         .nunique()
@@ -481,25 +653,30 @@ def render_live_dashboard() -> None:
         f"{top_hub.iloc[0]} aircraft near airport" if len(top_hub) else "All filtered flights are high-altitude"
     )
 
-    ground_spans = (
-        df[df["flight_phase"] == "On Ground"]
-        .groupby("icao24")["observed_at_utc"]
-        .agg(lambda s: (pd.to_datetime(s).max() - pd.to_datetime(s).min()).total_seconds() / 60.0)
-    )
-    parked_long = int((ground_spans >= 5).sum())
+    if not hist_df.empty:
+        ground_spans = (
+            hist_df[hist_df["flight_phase"] == "On Ground"]
+            .groupby("icao24")["observed_at_utc"]
+            .agg(lambda s: (pd.to_datetime(s).max() - pd.to_datetime(s).min()).total_seconds() / 60.0)
+        )
+        parked_long = int((ground_spans >= 5).sum())
+        parked_sub = "Stationary for 5+ min"
+    else:
+        parked_long = int((active_df["flight_phase"] == "On Ground").sum())
+        parked_sub = "Currently on apron/runway"
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Active Aircraft Tracked", f"{total_aircraft:,}", "Unique aircraft in view")
+    k1.metric("Active Aircraft Tracked", f"{total_aircraft:,}", "Live 3-min radar window")
     k2.metric("Airport Traffic vs. Overflights", f"{terminal_share:.0f}% Local", f"{overflight_share:.0f}% Passing Over")
     k3.metric("Busiest Airport", busiest_airport_name, busiest_airport_sub)
-    k4.metric("Aircraft Parked on Ground", f"{parked_long}", "Stationary for 5+ min")
+    k4.metric("Aircraft Parked on Ground", f"{parked_long}", parked_sub)
 
     st.write("")
 
     # --- 4 Clear Business Tabs ---
     tab1, tab2, tab3, tab4 = st.tabs(
         [
-            "🗺️ Airspace Radar & Airport Activity",
+            "🗺️ Live Airspace Radar & Airport Activity",
             "🛫 Overflights vs. Local Airport Traffic",
             "🏢 Airlines & Aircraft Countries",
             "⏱️ Ground Turnaround & Flight History",
@@ -509,16 +686,52 @@ def render_live_dashboard() -> None:
     with tab1:
         col_map, col_wave = st.columns([1.25, 1])
         with col_map:
-            st.subheader("Airspace Radar Map")
-            st.caption("Each airplane points in its actual direction of flight. Hover over any plane for flight details.")
-            deck = build_airplane_radar_map(df, airports_df)
+            if not live_kafka_raw.empty:
+                extracted_dt = pd.to_datetime(live_kafka_raw["extracted_at_utc"], utc=True).max()
+                radar_dt = pd.to_datetime(live_kafka_raw["observed_at_utc"], utc=True).max()
+                age_sec = max(0, int((datetime.now(timezone.utc) - extracted_dt).total_seconds()))
+                morocco_local_str = extracted_dt.astimezone(MOROCCO_TZ).strftime("%H:%M:%S")
+                utc_str = extracted_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+                radar_str = radar_dt.strftime("%H:%M:%S UTC")
+
+                st.subheader("Live Airspace Radar (Real-Time Kafka Stream)")
+                st.markdown(
+                    f"""
+                    <div class="map-timestamp-bar">
+                        <span>📡 <b>Data Extracted At:</b> {utc_str} ({morocco_local_str} Morocco Time)</span>
+                        <span>🛰️ <b>Radar Timestamp:</b> {radar_str} ({age_sec}s ago)</span>
+                        <span>✈️ <b>Live Aircraft:</b> {len(live_df)}</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                deck = build_airplane_radar_map(live_df, airports_df)
+            else:
+                wh_dt = pd.to_datetime(latest_hist_snapshot["observed_at_utc"], utc=True).max()
+                wh_local = wh_dt.astimezone(MOROCCO_TZ).strftime("%H:%M:%S")
+                wh_utc = wh_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+                st.subheader("Airspace Radar Map")
+                st.markdown(
+                    f"""
+                    <div class="map-timestamp-bar">
+                        <span>🕒 <b>Snapshot Extracted At:</b> {wh_utc} ({wh_local} Morocco Time)</span>
+                        <span>⏳ <b>Status:</b> Connecting to live Kafka stream...</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                if kafka_error:
+                    st.caption(f"Kafka stream note: `{kafka_error}`")
+                deck = build_airplane_radar_map(latest_hist_snapshot, airports_df)
+
             st.pydeck_chart(deck, use_container_width=True, height=490)
 
         with col_wave:
             st.subheader("Busiest Airports by Aircraft Activity")
-            st.caption("Total unique aircraft detected near each Moroccan airport during the selected period.")
+            st.caption("Unique aircraft detected near each Moroccan airport.")
+            chart_source = hist_df if not hist_df.empty else active_df
             airport_counts = (
-                df.groupby("airport_full_name", as_index=False)["icao24"]
+                chart_source.groupby("airport_full_name", as_index=False)["icao24"]
                 .nunique()
                 .rename(columns={"icao24": "Unique Aircraft"})
                 .sort_values("Unique Aircraft", ascending=True)
@@ -536,7 +749,7 @@ def render_live_dashboard() -> None:
                     "airport_full_name": "",
                     "Unique Aircraft": "Number of Unique Aircraft",
                 },
-                height=490,
+                height=525,
             )
             fig_airports.update_layout(
                 margin=dict(l=0, r=10, t=8, b=0),
@@ -544,12 +757,43 @@ def render_live_dashboard() -> None:
             )
             st.plotly_chart(fig_airports, use_container_width=True)
 
+        # Live Flight Schedule & Departure Tracker Table right below the map
+        st.markdown("#### 📋 Live Flight Departure & Telemetry Board")
+        board_df = (
+            active_df.sort_values(["flight_status", "flight_number"])[
+                [
+                    "flight_number",
+                    "airline_full_name",
+                    "departure_date",
+                    "departure_time_utc",
+                    "flight_status",
+                    "airport_full_name",
+                    "effective_altitude_m",
+                    "ground_speed_kmh",
+                ]
+            ]
+            .rename(
+                columns={
+                    "flight_number": "Flight",
+                    "airline_full_name": "Airline",
+                    "departure_date": "Departure Date",
+                    "departure_time_utc": "Departure / Origin Time",
+                    "flight_status": "Status",
+                    "airport_full_name": "Nearest Airport",
+                    "effective_altitude_m": "Altitude (m)",
+                    "ground_speed_kmh": "Speed (km/h)",
+                }
+            )
+        )
+        st.dataframe(board_df, use_container_width=True, hide_index=True, height=280)
+
     with tab2:
         st.subheader("Local Airport Flights vs. High-Altitude Overflights by Region")
         st.caption(
             "Compares flights arriving or departing Moroccan airports against international flights cruising overhead."
         )
-        df["flight_category_label"] = df.apply(
+        chart_source = (hist_df if not hist_df.empty else active_df).copy()
+        chart_source["flight_category_label"] = chart_source.apply(
             lambda r: "High-Altitude Overflight (Cruising ≥ 8,000 m)"
             if r["is_overflight"]
             else (
@@ -560,7 +804,7 @@ def render_live_dashboard() -> None:
             axis=1,
         )
         sector_split = (
-            df.groupby(["sector_name", "flight_category_label"], as_index=False)["icao24"]
+            chart_source.groupby(["sector_name", "flight_category_label"], as_index=False)["icao24"]
             .nunique()
             .rename(columns={"icao24": "Unique Aircraft"})
         )
@@ -587,12 +831,13 @@ def render_live_dashboard() -> None:
         st.plotly_chart(fig_sector, use_container_width=True)
 
     with tab3:
+        chart_source = hist_df if not hist_df.empty else active_df
         c_air, c_country = st.columns(2)
         with c_air:
             st.subheader("Top Airlines Operating in Moroccan Airspace")
             st.caption("Ranked by number of active aircraft (excludes unidentified private flights).")
             carriers = (
-                df[df["airline_full_name"] != "Private / Unidentified Operator"]
+                chart_source[chart_source["airline_full_name"] != "Private / Unidentified Operator"]
                 .groupby("airline_full_name", as_index=False)["icao24"]
                 .nunique()
                 .rename(columns={"icao24": "Unique Aircraft"})
@@ -620,7 +865,7 @@ def render_live_dashboard() -> None:
             st.subheader("Aircraft Country of Registration")
             st.caption("Breakdown of where active aircraft in Moroccan skies are registered.")
             countries = (
-                df.groupby("origin_country", as_index=False)["icao24"]
+                chart_source.groupby("origin_country", as_index=False)["icao24"]
                 .nunique()
                 .rename(columns={"icao24": "Unique Aircraft"})
                 .nlargest(12, "Unique Aircraft")
@@ -648,90 +893,94 @@ def render_live_dashboard() -> None:
         st.caption(
             "Tracks how long aircraft remain parked on the ground at Moroccan airports and how their status changes over time."
         )
-
-        history_df = (
-            df.groupby(
-                [
-                    "icao24",
-                    "airline_full_name",
-                    "flight_number",
-                    "airport_full_name",
-                    "sector_name",
-                    "flight_status",
-                ],
-                as_index=False,
+        if hist_df.empty:
+            st.info(
+                "⏳ Waiting for historical warehouse batches to accumulate multi-minute ground turnaround history."
             )
-            .agg(
-                first_seen=("observed_at_utc", "min"),
-                last_seen=("observed_at_utc", "max"),
-                readings=("observed_at_utc", "count"),
-            )
-        )
-        history_df["duration_mins"] = (
-            (pd.to_datetime(history_df["last_seen"]) - pd.to_datetime(history_df["first_seen"]))
-            .dt.total_seconds()
-            .div(60.0)
-            .round(1)
-        )
-        history_df["flight_label"] = (
-            history_df["airline_full_name"]
-            + " — "
-            + history_df["flight_number"]
-            + " ("
-            + history_df["icao24"].str.upper()
-            + ")"
-        )
-
-        left_hist, right_hist = st.columns([1.25, 1])
-        with left_hist:
-            st.markdown("**Aircraft Parked on Ground at Moroccan Airports**")
-            ground_df = (
-                history_df[history_df["flight_status"] == "Parked on Ground"]
-                .sort_values(["duration_mins", "last_seen"], ascending=[False, False])
-                .head(15)
-            )
-            if ground_df.empty:
-                st.info("No aircraft are currently detected parked on the ground under the active filters.")
-            else:
-                display_ground = ground_df[
+        else:
+            history_df = (
+                hist_df.groupby(
                     [
+                        "icao24",
                         "airline_full_name",
                         "flight_number",
                         "airport_full_name",
-                        "duration_mins",
-                        "last_seen",
-                    ]
-                ].rename(
-                    columns={
-                        "airline_full_name": "Airline",
-                        "flight_number": "Flight Number",
-                        "airport_full_name": "Airport",
-                        "duration_mins": "Observed Ground Time (Min)",
-                        "last_seen": "Last Detected (UTC)",
-                    }
+                        "sector_name",
+                        "flight_status",
+                    ],
+                    as_index=False,
                 )
-                st.dataframe(display_ground, use_container_width=True, hide_index=True)
-
-        with right_hist:
-            st.markdown("**Inspect a Specific Flight's Journey**")
-            flight_choices = sorted(history_df["flight_label"].unique().tolist())
-            selected_flight = st.selectbox("Choose a Flight", options=flight_choices)
-            single_flight = (
-                history_df[history_df["flight_label"] == selected_flight]
-                .sort_values("first_seen", ascending=False)[
-                    ["flight_status", "airport_full_name", "sector_name", "first_seen", "last_seen"]
-                ]
-                .rename(
-                    columns={
-                        "flight_status": "Flight Status",
-                        "airport_full_name": "Nearest Airport",
-                        "sector_name": "Airspace Region",
-                        "first_seen": "From (UTC)",
-                        "last_seen": "To (UTC)",
-                    }
+                .agg(
+                    first_seen=("observed_at_utc", "min"),
+                    last_seen=("observed_at_utc", "max"),
+                    readings=("observed_at_utc", "count"),
                 )
             )
-            st.dataframe(single_flight, use_container_width=True, hide_index=True)
+            history_df["duration_mins"] = (
+                (pd.to_datetime(history_df["last_seen"]) - pd.to_datetime(history_df["first_seen"]))
+                .dt.total_seconds()
+                .div(60.0)
+                .round(1)
+            )
+            history_df["flight_label"] = (
+                history_df["airline_full_name"]
+                + " — "
+                + history_df["flight_number"]
+                + " ("
+                + history_df["icao24"].str.upper()
+                + ")"
+            )
+
+            left_hist, right_hist = st.columns([1.25, 1])
+            with left_hist:
+                st.markdown("**Aircraft Parked on Ground at Moroccan Airports**")
+                ground_df = (
+                    history_df[history_df["flight_status"] == "Parked on Ground"]
+                    .sort_values(["duration_mins", "last_seen"], ascending=[False, False])
+                    .head(15)
+                )
+                if ground_df.empty:
+                    st.info("No aircraft are currently detected parked on the ground under the active filters.")
+                else:
+                    display_ground = ground_df[
+                        [
+                            "airline_full_name",
+                            "flight_number",
+                            "airport_full_name",
+                            "duration_mins",
+                            "last_seen",
+                        ]
+                    ].rename(
+                        columns={
+                            "airline_full_name": "Airline",
+                            "flight_number": "Flight Number",
+                            "airport_full_name": "Airport",
+                            "duration_mins": "Observed Ground Time (Min)",
+                            "last_seen": "Last Detected (UTC)",
+                        }
+                    )
+                    st.dataframe(display_ground, use_container_width=True, hide_index=True)
+
+            with right_hist:
+                st.markdown("**Inspect a Specific Flight's Journey**")
+                flight_choices = sorted(history_df["flight_label"].unique().tolist())
+                selected_flight = st.selectbox("Choose a Flight", options=flight_choices)
+                single_flight = (
+                    history_df[history_df["flight_label"] == selected_flight]
+                    .sort_values("first_seen", ascending=False)[
+                        ["flight_status", "airport_full_name", "sector_name", "first_seen", "last_seen"]
+                    ]
+                    .rename(
+                        columns={
+                            "flight_status": "Flight Status",
+                            "airport_full_name": "Nearest Airport",
+                            "sector_name": "Airspace Region",
+                            "first_seen": "From (UTC)",
+                            "last_seen": "To (UTC)",
+                        }
+                    )
+                )
+                st.dataframe(single_flight, use_container_width=True, hide_index=True)
 
 
 render_live_dashboard()
