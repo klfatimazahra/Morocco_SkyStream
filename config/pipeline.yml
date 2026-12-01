@@ -11,7 +11,7 @@ opensky:
     lomin: -17.1
     lamax: 36.0
     lomax: -1.0
-  polls_per_run: 3
+  polls_per_run: 1
   poll_interval_seconds: 10
   request_timeout_seconds: 15
 

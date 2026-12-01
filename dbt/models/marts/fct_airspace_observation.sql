@@ -11,6 +11,7 @@ SELECT
     o.baro_altitude_m,
     o.effective_altitude_m,
     o.ground_speed_kmh,
+    o.true_track_deg,
     o.vertical_rate_ms,
     o.on_ground,
     o.flight_phase,

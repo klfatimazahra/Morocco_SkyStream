@@ -1,8 +1,10 @@
 import os
+import urllib.parse
 from datetime import datetime, timezone
 import duckdb
 import pandas as pd
 import plotly.express as px
+import pydeck as pdk
 import streamlit as st
 
 st.set_page_config(
@@ -12,7 +14,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Hide sidebar completely & style clean executive cards and top filter bar
+# Hide sidebar completely & style executive KPI cards and top filter bar
 st.markdown(
     """
     <style>
@@ -58,9 +60,19 @@ st.markdown(
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "minio:9000")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ROOT_USER", "minioadmin")
 MINIO_SECRET_KEY = os.getenv("MINIO_ROOT_PASSWORD", "minioadmin")
-GOLD_BUCKET_PATH = f"s3://{os.getenv('LAKEHOUSE_BUCKET', 'lakehouse')}/gold"
+BUCKET_NAME = os.getenv("LAKEHOUSE_BUCKET", "lakehouse")
+GOLD_BUCKET_PATH = f"s3://{BUCKET_NAME}/gold"
+SILVER_BUCKET_PATH = f"s3://{BUCKET_NAME}/silver/observations"
 
-# Full human-readable airline names for common operators in Moroccan airspace
+# Crisp yellow airplane SVG icon pointing North (0 deg), rotated dynamically by flight heading
+PLANE_SVG = """
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path fill="#FACC15" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"
+        d="M32 4 L36 22 L58 34 L58 40 L36 34 L36 50 L44 56 L44 60 L32 57 L20 60 L20 56 L28 50 L28 34 L6 40 L6 34 L28 22 Z"/>
+</svg>
+""".strip()
+PLANE_ICON_URL = f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(PLANE_SVG)}"
+
 AIRLINE_FULL_NAMES = {
     "RAM": "Royal Air Maroc",
     "MAC": "Air Arabia Maroc",
@@ -134,14 +146,6 @@ PHASE_DISPLAY = {
     "Terminal / Low Altitude": "Low-Altitude / Airport Zone",
 }
 
-PHASE_COLORS = {
-    "Parked on Ground": "#d97706",
-    "Taking Off / Climbing": "#059669",
-    "Landing / Descending": "#dc2626",
-    "Cruising at High Altitude": "#2563eb",
-    "Low-Altitude / Airport Zone": "#7c3aed",
-}
-
 
 def resolve_airline_name(prefix: str | None) -> str:
     code = (prefix or "").strip().upper()
@@ -181,22 +185,128 @@ def query_gold(sql: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def load_airport_lookup() -> dict[str, str]:
-    """Map ICAO codes to full human-readable 'City — Airport Name' labels."""
+def load_airports_df() -> pd.DataFrame:
     try:
-        df = query_gold(
+        return query_gold(
             f"""
-            SELECT DISTINCT icao_code, municipality, airport_name
+            SELECT DISTINCT
+                icao_code,
+                iata_code,
+                municipality,
+                airport_name,
+                hub_tier,
+                latitude,
+                longitude
             FROM read_parquet('{GOLD_BUCKET_PATH}/dim_airport.parquet')
             ORDER BY municipality, airport_name
             """
         )
-        return {
-            row.icao_code: f"{row.municipality} — {row.airport_name}"
-            for row in df.itertuples()
-        }
     except Exception:
-        return {}
+        return pd.DataFrame()
+
+
+def build_airplane_radar_map(df: pd.DataFrame, airports_df: pd.DataFrame) -> pdk.Deck:
+    """Render Flightradar24-style dark map with rotated yellow airplane icons."""
+    latest = (
+        df.sort_values("observed_at_utc")
+        .groupby("icao24", as_index=False)
+        .last()
+        .dropna(subset=["latitude", "longitude"])
+        .copy()
+    )
+
+    heading = pd.to_numeric(latest.get("true_track_deg", 0), errors="coerce").fillna(0.0)
+    # PyDeck IconLayer rotates counter-clockwise; convert clockwise compass heading to CCW angle
+    latest["icon_angle"] = (360.0 - heading) % 360.0
+    latest["icon_data"] = [
+        {"url": PLANE_ICON_URL, "width": 64, "height": 64, "anchorX": 32, "anchorY": 32}
+        for _ in range(len(latest))
+    ]
+    latest["alt_fmt"] = latest["effective_altitude_m"].fillna(0).round(0).astype(int).astype(str) + " m"
+    latest["spd_fmt"] = latest["ground_speed_kmh"].fillna(0).round(0).astype(int).astype(str) + " km/h"
+    latest["dist_fmt"] = latest["distance_to_airport_km"].fillna(0).round(0).astype(int).astype(str) + " km"
+
+    layers = []
+
+    # Subtle Moroccan airport markers & city labels
+    if not airports_df.empty:
+        ap = airports_df.copy()
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=ap,
+                get_position="[longitude, latitude]",
+                get_fill_color=[56, 189, 248, 190],
+                get_line_color=[15, 23, 42, 255],
+                line_width_min_pixels=1.5,
+                get_radius=6500,
+                radius_min_pixels=4,
+                radius_max_pixels=7,
+                pickable=False,
+            )
+        )
+        layers.append(
+            pdk.Layer(
+                "TextLayer",
+                data=ap,
+                get_position="[longitude, latitude]",
+                get_text="municipality",
+                get_size=12,
+                get_color=[226, 232, 240, 220],
+                get_alignment_baseline="'top'",
+                get_pixel_offset=[0, 8],
+                pickable=False,
+            )
+        )
+
+    # Yellow airplane icons oriented in direction of flight
+    layers.append(
+        pdk.Layer(
+            "IconLayer",
+            data=latest,
+            get_icon="icon_data",
+            get_position="[longitude, latitude]",
+            get_angle="icon_angle",
+            get_size=28,
+            size_scale=1,
+            size_min_pixels=18,
+            size_max_pixels=34,
+            pickable=True,
+        )
+    )
+
+    view_state = pdk.ViewState(
+        latitude=31.2,
+        longitude=-7.5,
+        zoom=4.8,
+        pitch=0,
+    )
+
+    tooltip = {
+        "html": (
+            "<div style='font-family: sans-serif; font-size: 12px; line-height: 1.5;'>"
+            "<b style='color:#FACC15; font-size:13px;'>✈️ {flight_number}</b><br/>"
+            "<b>Airline:</b> {airline_full_name}<br/>"
+            "<b>Status:</b> {flight_status}<br/>"
+            "<b>Nearest Airport:</b> {airport_full_name} ({dist_fmt})<br/>"
+            "<b>Altitude:</b> {alt_fmt} &nbsp;|&nbsp; <b>Speed:</b> {spd_fmt}"
+            "</div>"
+        ),
+        "style": {
+            "backgroundColor": "#0F172A",
+            "color": "#F8FAFC",
+            "border": "1px solid #334155",
+            "borderRadius": "8px",
+            "padding": "8px 12px",
+        },
+    }
+
+    return pdk.Deck(
+        layers=layers,
+        initial_view_state=view_state,
+        map_style="https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+        tooltip=tooltip,
+    )
 
 
 # --- Executive Header ---
@@ -210,15 +320,29 @@ with hdr_left:
                     ✈️ Moroccan Airspace & Airport Operations Monitor
                 </span>
                 <div style="font-size: 0.88rem; color: #94a3b8; margin-top: 3px;">
-                    Live Flight Activity, Airport Traffic Peaks, Airline Market Share & Ground Turnaround Times
+                    Flight Activity, Airport Traffic Peaks, Airline Market Share & Ground Turnaround Times
                 </div>
             </div>
+            <span class="live-pill">● AUTO-REFRESH (30s)</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
+with hdr_right:
+    st.write("")
+    if st.button("🔄 Refresh Data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
-airport_lookup = load_airport_lookup()
+airports_df = load_airports_df()
+airport_lookup = (
+    {
+        row.icao_code: f"{row.municipality} — {row.airport_name}"
+        for row in airports_df.itertuples()
+    }
+    if not airports_df.empty
+    else {}
+)
 airport_display_options = ["All Moroccan Airports"] + sorted(airport_lookup.values())
 reverse_airport_lookup = {v: k for k, v in airport_lookup.items()}
 
@@ -282,7 +406,7 @@ def render_live_dashboard() -> None:
     except Exception:
         st.info(
             "⏳ **Waiting for initial flight data...** "
-            "As soon as the first data batch finishes processing, live flights and airport charts will appear automatically."
+            "As soon as the first batch finishes processing, aircraft positions and airport charts will appear automatically."
         )
         return
 
@@ -290,7 +414,21 @@ def render_live_dashboard() -> None:
         st.warning("No flight records have been received yet.")
         return
 
-    # Enrich with full human-readable labels for non-technical users
+    # Pull flight heading (true_track_deg) from Silver if not yet materialized in Gold fact
+    if "true_track_deg" not in fct.columns:
+        try:
+            headings = query_gold(
+                f"""
+                SELECT LOWER(TRIM(icao24)) AS icao24, LAST(true_track_deg) AS true_track_deg
+                FROM read_parquet('{SILVER_BUCKET_PATH}/**/*.parquet', hive_partitioning=true)
+                GROUP BY 1
+                """
+            )
+            fct = fct.merge(headings, on="icao24", how="left")
+        except Exception:
+            fct["true_track_deg"] = 0.0
+
+    # Full human-readable labels for non-technical users
     fct["airport_full_name"] = fct.apply(
         lambda r: f"{r['municipality']} — {r['airport_name']}"
         if pd.notna(r.get("airport_name")) and pd.notna(r.get("municipality"))
@@ -308,7 +446,7 @@ def render_live_dashboard() -> None:
     age_mins = max(0, int((datetime.now(timezone.utc) - latest_ts).total_seconds() // 60))
     synced_time = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
     st.caption(
-        f"Last Radar Update: **{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}** "
+        f"Latest Radar Batch: **{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}** "
         f"({age_mins} min ago)  •  Screen Refreshed: **{synced_time}**"
     )
 
@@ -343,36 +481,25 @@ def render_live_dashboard() -> None:
         f"{top_hub.iloc[0]} aircraft near airport" if len(top_hub) else "All filtered flights are high-altitude"
     )
 
-    # Ground stays (from snapshot parquet if available, otherwise computed directly from observations)
-    try:
-        snap = query_gold(f"SELECT * FROM read_parquet('{GOLD_BUCKET_PATH}/snap_aircraft_status.parquet')")
-    except Exception:
-        snap = pd.DataFrame()
-
-    if not snap.empty and "observation_span_minutes" in snap.columns:
-        parked_long = snap[
-            (snap["flight_phase"] == "On Ground") & (snap["observation_span_minutes"].fillna(0) >= 5)
-        ]["icao24"].nunique()
-    else:
-        ground_spans = (
-            df[df["flight_phase"] == "On Ground"]
-            .groupby("icao24")["observed_at_utc"]
-            .agg(lambda s: (pd.to_datetime(s).max() - pd.to_datetime(s).min()).total_seconds() / 60.0)
-        )
-        parked_long = int((ground_spans >= 5).sum())
+    ground_spans = (
+        df[df["flight_phase"] == "On Ground"]
+        .groupby("icao24")["observed_at_utc"]
+        .agg(lambda s: (pd.to_datetime(s).max() - pd.to_datetime(s).min()).total_seconds() / 60.0)
+    )
+    parked_long = int((ground_spans >= 5).sum())
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Active Aircraft Tracked", f"{total_aircraft:,}", "Unique aircraft in selected view")
+    k1.metric("Active Aircraft Tracked", f"{total_aircraft:,}", "Unique aircraft in view")
     k2.metric("Airport Traffic vs. Overflights", f"{terminal_share:.0f}% Local", f"{overflight_share:.0f}% Passing Over")
     k3.metric("Busiest Airport", busiest_airport_name, busiest_airport_sub)
-    k4.metric("Aircraft Parked on Ground", f"{parked_long}", "Stationary for 5+ minutes")
+    k4.metric("Aircraft Parked on Ground", f"{parked_long}", "Stationary for 5+ min")
 
     st.write("")
 
     # --- 4 Clear Business Tabs ---
     tab1, tab2, tab3, tab4 = st.tabs(
         [
-            "🗺️ Live Airspace Map & Airport Peaks",
+            "🗺️ Airspace Radar & Airport Activity",
             "🛫 Overflights vs. Local Airport Traffic",
             "🏢 Airlines & Aircraft Countries",
             "⏱️ Ground Turnaround & Flight History",
@@ -380,49 +507,12 @@ def render_live_dashboard() -> None:
     )
 
     with tab1:
-        col_map, col_wave = st.columns([1.15, 1])
+        col_map, col_wave = st.columns([1.25, 1])
         with col_map:
-            st.subheader("Live Aircraft Locations Across Morocco")
-            st.caption("Each dot shows the latest position of an aircraft, colored by its current flight status.")
-            latest_positions = (
-                df.sort_values("observed_at_utc")
-                .groupby("icao24", as_index=False)
-                .last()
-                .dropna(subset=["latitude", "longitude"])
-            )
-            fig_map = px.scatter_mapbox(
-                latest_positions,
-                lat="latitude",
-                lon="longitude",
-                color="flight_status",
-                color_discrete_map=PHASE_COLORS,
-                hover_name="flight_number",
-                hover_data={
-                    "airline_full_name": True,
-                    "airport_full_name": True,
-                    "effective_altitude_m": ":.0f",
-                    "ground_speed_kmh": ":.0f",
-                    "flight_status": False,
-                    "latitude": False,
-                    "longitude": False,
-                },
-                labels={
-                    "airline_full_name": "Airline",
-                    "airport_full_name": "Nearest Airport",
-                    "effective_altitude_m": "Altitude (m)",
-                    "ground_speed_kmh": "Speed (km/h)",
-                },
-                zoom=4.7,
-                center={"lat": 30.8, "lon": -7.5},
-                mapbox_style="open-street-map",
-                height=460,
-            )
-            fig_map.update_traces(marker=dict(size=10, opacity=0.9))
-            fig_map.update_layout(
-                margin=dict(l=0, r=0, t=8, b=0),
-                legend_title_text="Flight Status",
-            )
-            st.plotly_chart(fig_map, use_container_width=True)
+            st.subheader("Airspace Radar Map")
+            st.caption("Each airplane points in its actual direction of flight. Hover over any plane for flight details.")
+            deck = build_airplane_radar_map(df, airports_df)
+            st.pydeck_chart(deck, use_container_width=True, height=490)
 
         with col_wave:
             st.subheader("Busiest Airports by Aircraft Activity")
@@ -446,7 +536,7 @@ def render_live_dashboard() -> None:
                     "airport_full_name": "",
                     "Unique Aircraft": "Number of Unique Aircraft",
                 },
-                height=460,
+                height=490,
             )
             fig_airports.update_layout(
                 margin=dict(l=0, r=10, t=8, b=0),
@@ -559,7 +649,6 @@ def render_live_dashboard() -> None:
             "Tracks how long aircraft remain parked on the ground at Moroccan airports and how their status changes over time."
         )
 
-        # Build clean human-readable history table (works with or without snap_aircraft_status.parquet)
         history_df = (
             df.groupby(
                 [
