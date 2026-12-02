@@ -307,7 +307,7 @@ def load_live_kafka_planes() -> pd.DataFrame:
             return pd.DataFrame()
 
         kdf = pd.DataFrame(records)
-        kdf["obs_dt"] = pd.to_datetime(kdf["observed_at_utc"], utc=True)
+        kdf["obs_dt"] = pd.to_datetime(kdf["observed_at_utc"], format="ISO8601", utc=True)
         cutoff = kdf["obs_dt"].max() - timedelta(minutes=3)
 
         # Keep every active aircraft seen in the last 3 minutes using its newest coordinates
@@ -356,9 +356,9 @@ def apply_top_filters(
     if airport_icao != "ALL":
         out = out[out["nearest_airport_icao"] == airport_icao]
     if scope == "Local Airport Arrivals & Departures":
-        out = out[out["is_terminal_traffic"]]
+        out = out[out["is_terminal_traffic"].fillna(False)]
     elif scope == "High-Altitude Overflights (Passing Through)":
-        out = out[out["is_overflight"]]
+        out = out[out["is_overflight"].fillna(False)]
     if status_label != "All Statuses":
         out = out[out["flight_status"] == status_label]
     return out
@@ -611,10 +611,9 @@ def render_live_dashboard() -> None:
         fct["flight_number"] = fct["callsign"].apply(
             lambda c: "Private / Unlisted Flight" if not c or c == "UNKNOWN" else str(c).strip()
         )
-        fct["departure_date"] = pd.to_datetime(fct["observed_at_utc"]).dt.strftime("%Y-%m-%d")
-        fct["departure_time_utc"] = pd.to_datetime(fct["observed_at_utc"]).dt.strftime(
-            "%Y-%m-%d %H:%M UTC"
-        )
+        fct_obs_dt = pd.to_datetime(fct["observed_at_utc"], format="ISO8601", utc=True)
+        fct["departure_date"] = fct_obs_dt.dt.strftime("%Y-%m-%d")
+        fct["departure_time_utc"] = fct_obs_dt.dt.strftime("%Y-%m-%d %H:%M UTC")
         fct["departure_airport"] = "Warehouse Snapshot"
 
     # Apply Top Filters to both Live Stream (Kafka) and Historical Warehouse (Gold)
@@ -639,10 +638,10 @@ def render_live_dashboard() -> None:
 
     # --- Top Executive KPI Summary ---
     total_aircraft = active_df["icao24"].nunique()
-    terminal_share = active_df["is_terminal_traffic"].mean() * 100
-    overflight_share = active_df["is_overflight"].mean() * 100
+    terminal_share = active_df["is_terminal_traffic"].fillna(False).mean() * 100
+    overflight_share = active_df["is_overflight"].fillna(False).mean() * 100
 
-    terminal_only = active_df[active_df["is_terminal_traffic"]]
+    terminal_only = active_df[active_df["is_terminal_traffic"].fillna(False)]
     top_hub = (
         terminal_only.groupby("airport_full_name")["icao24"]
         .nunique()
@@ -654,12 +653,16 @@ def render_live_dashboard() -> None:
     )
 
     if not hist_df.empty:
-        ground_spans = (
-            hist_df[hist_df["flight_phase"] == "On Ground"]
-            .groupby("icao24")["observed_at_utc"]
-            .agg(lambda s: (pd.to_datetime(s).max() - pd.to_datetime(s).min()).total_seconds() / 60.0)
-        )
-        parked_long = int((ground_spans >= 5).sum())
+        ground_obs = hist_df[hist_df["flight_phase"] == "On Ground"].copy()
+        if ground_obs.empty:
+            parked_long = 0
+        else:
+            ground_obs["obs_ts"] = pd.to_datetime(ground_obs["observed_at_utc"], format="ISO8601", utc=True)
+            ground_spans = (
+                ground_obs.groupby("icao24")["obs_ts"]
+                .agg(lambda s: float((s.max() - s.min()).total_seconds() / 60.0))
+            )
+            parked_long = int((pd.to_numeric(ground_spans, errors="coerce").fillna(0.0) >= 5.0).sum())
         parked_sub = "Stationary for 5+ min"
     else:
         parked_long = int((active_df["flight_phase"] == "On Ground").sum())
@@ -687,8 +690,8 @@ def render_live_dashboard() -> None:
         col_map, col_wave = st.columns([1.25, 1])
         with col_map:
             if not live_kafka_raw.empty:
-                extracted_dt = pd.to_datetime(live_kafka_raw["extracted_at_utc"], utc=True).max()
-                radar_dt = pd.to_datetime(live_kafka_raw["observed_at_utc"], utc=True).max()
+                extracted_dt = pd.to_datetime(live_kafka_raw["extracted_at_utc"], format="ISO8601", utc=True).max()
+                radar_dt = pd.to_datetime(live_kafka_raw["observed_at_utc"], format="ISO8601", utc=True).max()
                 age_sec = max(0, int((datetime.now(timezone.utc) - extracted_dt).total_seconds()))
                 morocco_local_str = extracted_dt.astimezone(MOROCCO_TZ).strftime("%H:%M:%S")
                 utc_str = extracted_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -707,7 +710,7 @@ def render_live_dashboard() -> None:
                 )
                 deck = build_airplane_radar_map(live_df, airports_df)
             else:
-                wh_dt = pd.to_datetime(latest_hist_snapshot["observed_at_utc"], utc=True).max()
+                wh_dt = pd.to_datetime(latest_hist_snapshot["observed_at_utc"], format="ISO8601", utc=True).max()
                 wh_local = wh_dt.astimezone(MOROCCO_TZ).strftime("%H:%M:%S")
                 wh_utc = wh_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
                 st.subheader("Airspace Radar Map")
@@ -795,10 +798,10 @@ def render_live_dashboard() -> None:
         chart_source = (hist_df if not hist_df.empty else active_df).copy()
         chart_source["flight_category_label"] = chart_source.apply(
             lambda r: "High-Altitude Overflight (Cruising ≥ 8,000 m)"
-            if r["is_overflight"]
+            if bool(r["is_overflight"])
             else (
                 "Local Airport Arrival / Departure (< 3,000 m)"
-                if r["is_terminal_traffic"]
+                if bool(r["is_terminal_traffic"])
                 else "Mid-Altitude Climb or Descent"
             ),
             axis=1,
@@ -916,8 +919,10 @@ def render_live_dashboard() -> None:
                     readings=("observed_at_utc", "count"),
                 )
             )
+            first_seen_dt = pd.to_datetime(history_df["first_seen"], format="ISO8601", utc=True)
+            last_seen_dt = pd.to_datetime(history_df["last_seen"], format="ISO8601", utc=True)
             history_df["duration_mins"] = (
-                (pd.to_datetime(history_df["last_seen"]) - pd.to_datetime(history_df["first_seen"]))
+                (last_seen_dt - first_seen_dt)
                 .dt.total_seconds()
                 .div(60.0)
                 .round(1)

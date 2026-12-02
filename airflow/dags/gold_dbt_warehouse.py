@@ -39,7 +39,7 @@ with DAG(
 
     dbt_snapshot = BashOperator(
         task_id="dbt_scd2_snapshot",
-        bash_command=f"cd {DBT_PROJECT_DIR} && dbt snapshot --profiles-dir .",
+        bash_command="cd /opt/airflow/dbt && dbt run --select staging --profiles-dir . && dbt snapshot --profiles-dir .",
     )
 
     dbt_build = BashOperator(
